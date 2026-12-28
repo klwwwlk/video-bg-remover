@@ -26,8 +26,6 @@ from .video_io import extract, read_rgb
 
 WORK_ROOT = os.environ.get("VBR_WORK", os.path.join(tempfile.gettempdir(), "vbr_work"))
 UNIFIED_OBJ = 1
-ACT_ADD = "➕ 加入（保留／救回）"
-ACT_SUB = "➖ 排除（去除背景）"
 FPS_CHOICES = ["原始", "30", "24", "15", "10"]
 PREVIEW_BG_MODES = {
     "棋盤格（透明）": "checkerboard",
@@ -574,12 +572,6 @@ def build_ui() -> tuple[gr.Blocks, dict]:
                         frame = gr.Slider(0, 1, value=0, step=1, label="影格", interactive=False, scale=4)
                         next_btn = gr.Button("下一格 ▶", scale=1, min_width=80)
                     gr.HTML(CANVAS_HTML)
-                    action_radio = gr.Radio(
-                        choices=[ACT_ADD, ACT_SUB],
-                        value=ACT_ADD,
-                        label="點擊／筆刷動作（點一下手中物品＝加回；點背景雜物＝排除）",
-                        elem_id="vbr-action-radio",
-                    )
                     with gr.Row():
                         undo_btn = gr.Button("↩️ 復原一步", variant="secondary", size="sm")
                         reset_btn = gr.Button("🔄 重設回自動偵測", variant="secondary", size="sm")

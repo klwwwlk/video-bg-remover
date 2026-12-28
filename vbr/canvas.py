@@ -210,6 +210,17 @@ input[type="range"] { touch-action: pan-y; }
     border: 2px solid rgba(255,255,255,0.35); cursor: pointer; padding: 0;
 }
 .vbr-pz-swatch.active { border-color: #fff; box-shadow: 0 0 0 2px #3b82f6; transform: scale(1.12); }
+#vbr-action-bar {
+    display: flex; gap: 8px; padding: 8px 10px; background: #192030;
+    border-bottom: 1px solid rgba(148,163,184,0.22);
+}
+.vbr-act-btn {
+    flex: 1; background: #2d3748; color: #e2e8f0; border: 2px solid rgba(255,255,255,0.16);
+    border-radius: 10px; padding: 8px 10px; font-size: 14px; font-weight: 600;
+    cursor: pointer; min-height: 42px !important; transition: background 0.12s, border-color 0.12s;
+}
+#vbr-act-add.active { background: #16a34a; border-color: #86efac; color: #ffffff; }
+#vbr-act-sub.active { background: #dc2626; border-color: #fca5a5; color: #ffffff; }
 #vbr-brush-bar {
     display: none; align-items: center; gap: 8px; padding: 6px 10px;
     background: #192030; border-bottom: 1px solid rgba(148,163,184,0.18);
@@ -254,6 +265,10 @@ CANVAS_HTML = """
     <button type="button" class="vbr-pz-swatch" data-hex="#000000" title="深黑" style="background:#000000;"></button>
     <button type="button" class="vbr-pz-swatch" data-hex="#FFFFFF" title="純白" style="background:#FFFFFF;"></button>
   </div>
+  <div id="vbr-action-bar">
+    <button type="button" class="vbr-act-btn active" id="vbr-act-add" aria-pressed="true">➕ 加入（保留／救回）</button>
+    <button type="button" class="vbr-act-btn" id="vbr-act-sub" aria-pressed="false">➖ 排除（去除背景）</button>
+  </div>
   <div id="vbr-brush-bar">
     <span>筆刷粗細</span>
     <input type="range" id="vbr-brush-size" min="4" max="90" value="24" step="2" />
@@ -263,7 +278,7 @@ CANVAS_HTML = """
     <canvas id="vbr-panzoom-canvas"></canvas>
     <div id="vbr-pz-empty">請先在上方「① 載入影片」按「⚡ 載入並自動偵測主體」</div>
   </div>
-  <div id="vbr-pz-hint">雙指捏合／滾輪縮放 ｜ 「✋ 移動」或雙指拖曳平移 ｜ 選「🎯 點選」輕點手中物品加回，選「🖌️ 筆刷」直接塗抹微調</div>
+  <div id="vbr-pz-hint">雙指捏合／滾輪縮放 ｜ 「✋ 移動」或雙指拖曳平移 ｜ 綠＝保留加回、紅＝排除去除（點選與筆刷共用）</div>
 </div>
 """
 
@@ -287,6 +302,7 @@ CANVAS_JS = r"""
     origW: 0, origH: 0, dispW: 0, dispH: 0, frameIdx: 0, points: [],
     maskHex: '#962D7D',
     tool: 'point', // 'hand' | 'point' | 'brush'
+    action: 'add', // 'add' | 'sub'
     brushSize: 24,
     zoom: 1, fitZoom: 1, panX: 0, panY: 0,
     hasFitted: false, spaceDown: false,
@@ -326,14 +342,7 @@ CANVAS_JS = r"""
   }
 
   function getActiveAction() {
-    // Check selected radio inside #vbr-action-radio
-    const root = document.getElementById('vbr-action-radio');
-    if (!root) return 'add';
-    const checked = root.querySelector('input[type="radio"]:checked');
-    if (checked && String(checked.value).includes('排除')) return 'sub';
-    const activeLbl = root.querySelector('label.selected, [aria-checked="true"]');
-    if (activeLbl && activeLbl.textContent.includes('排除')) return 'sub';
-    return 'add';
+    return st.action === 'sub' ? 'sub' : 'add';
   }
 
   function hexToRgb(hex) {
@@ -782,6 +791,25 @@ CANVAS_JS = r"""
     btn.addEventListener('click', () => { pinEnabled = !pinEnabled; sync(); applyMobilePinLayout(); });
   }
 
+  function attachActionButtons() {
+    const addBtn = document.getElementById('vbr-act-add');
+    const subBtn = document.getElementById('vbr-act-sub');
+    if (!addBtn || !subBtn || addBtn.dataset.vbrActHooked) return;
+    addBtn.dataset.vbrActHooked = '1';
+    subBtn.dataset.vbrActHooked = '1';
+    const sync = () => {
+      const isAdd = st.action !== 'sub';
+      addBtn.classList.toggle('active', isAdd);
+      addBtn.setAttribute('aria-pressed', isAdd ? 'true' : 'false');
+      subBtn.classList.toggle('active', !isAdd);
+      subBtn.setAttribute('aria-pressed', !isAdd ? 'true' : 'false');
+      render();
+    };
+    addBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); st.action = 'add'; sync(); });
+    subBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); st.action = 'sub'; sync(); });
+    sync();
+  }
+
   window.addEventListener('resize', () => {
     if (window.innerWidth !== lastWinWidth) {
       lastWinWidth = window.innerWidth;
@@ -791,6 +819,7 @@ CANVAS_JS = r"""
 
   setInterval(() => {
     pollPayload();
+    attachActionButtons();
     attachPinButton();
     applyMobilePinLayout();
   }, 160);
