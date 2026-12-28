@@ -183,8 +183,23 @@ footer { display: none !important; }
     #vbr-left-col { order: 2 !important; width: 100% !important; }
 }
 
-/* Prevent accidental track-tap jump on mobile sliders? keep thumb easy to grab */
-input[type="range"] { touch-action: pan-y; }
+/* Disable click-to-jump on ALL slider tracks: only dragging the circular thumb changes the value. */
+input[type="range"] {
+    pointer-events: none !important;
+    touch-action: pan-y;
+}
+input[type="range"]::-webkit-slider-thumb {
+    pointer-events: auto !important;
+    touch-action: none;
+    cursor: grab;
+}
+input[type="range"]::-webkit-slider-thumb:active { cursor: grabbing; }
+input[type="range"]::-moz-range-thumb {
+    pointer-events: auto !important;
+    touch-action: none;
+    cursor: grab;
+}
+input[type="range"]::-moz-range-thumb:active { cursor: grabbing; }
 
 /* HTML5 Pan / Zoom / Point / Brush Canvas */
 #vbr-pz-wrap {
@@ -232,10 +247,10 @@ input[type="range"] { touch-action: pan-y; }
 #vbr-brush-size { flex: 1; max-width: 220px; }
 #vbr-pz-stage {
     position: relative; width: 100%; height: 390px; background: #0f131a;
-    overflow: hidden; touch-action: none;
+    overflow: hidden; touch-action: pan-y;
 }
 @media (max-width: 900px) { #vbr-pz-stage { height: 340px; } }
-#vbr-panzoom-canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+#vbr-panzoom-canvas { display: block; width: 100%; height: 100%; touch-action: pan-y; }
 #vbr-pz-hint {
     padding: 5px 10px; font-size: 12px; color: #cbd5e1 !important; background: #171c28;
     border-top: 1px solid rgba(148,163,184,0.16);
@@ -280,7 +295,7 @@ CANVAS_HTML = """
     <canvas id="vbr-panzoom-canvas"></canvas>
     <div id="vbr-pz-empty">請先在上方「① 載入影片」按「⚡ 載入並自動偵測主體」</div>
   </div>
-  <div id="vbr-pz-hint">雙指捏合／滾輪縮放 ｜ 「✋ 移動」或雙指拖曳平移 ｜ 綠＝保留加回、紅＝排除去除（點選與筆刷共用）</div>
+  <div id="vbr-pz-hint">只有「✋ 移動」可拖曳圖片 ｜ 雙指皆落在圖片上才可縮放 ｜ 滑動空白區可正常捲動網頁 ｜ 綠＝保留、紅＝排除</div>
 </div>
 """
 
@@ -311,7 +326,7 @@ CANVAS_JS = r"""
     lastPayloadKey: '', seq: 0,
     // Pointers
     pointers: new Map(),
-    isDragging: false, isBrushing: false,
+    isDragging: false, isBrushing: false, isTapping: false, isPinching: false,
     dragStartX: 0, dragStartY: 0, panStartX: 0, panStartY: 0, movedDist: 0,
     lastBrushX: 0, lastBrushY: 0,
     hoverImgX: -1, hoverImgY: -1,
@@ -597,52 +612,94 @@ CANVAS_JS = r"""
       });
     });
 
+    function isInsideImage(dx, dy) {
+      return st.rgbImg && dx >= 0 && dy >= 0 && dx <= st.dispW && dy <= st.dispH;
+    }
+
     canvas.addEventListener('wheel', (e) => {
+      const [dx, dy] = screenToDisp(e.clientX, e.clientY);
+      if (!isInsideImage(dx, dy)) return;
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
       applyZoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - rect.left, e.clientY - rect.top);
     }, { passive: false });
 
-    canvas.addEventListener('pointerdown', (e) => {
-      canvas.setPointerCapture(e.pointerId);
-      st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      if (st.pointers.size === 2) {
-        st.isBrushing = false;
-        const pts = Array.from(st.pointers.values());
-        const rect = canvas.getBoundingClientRect();
-        st.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-        st.pinchStartZoom = st.zoom;
-        st.pinchStartMidX = (pts[0].x + pts[1].x) / 2 - rect.left;
-        st.pinchStartMidY = (pts[0].y + pts[1].y) / 2 - rect.top;
-        st.pinchStartPanX = st.panX;
-        st.pinchStartPanY = st.panY;
+    // Only block native page scrolling when touching INSIDE the image in hand/brush mode or 2-finger pinch on image
+    const handleTouchGuard = (e) => {
+      if (!st.rgbImg) return;
+      if (e.touches.length === 2) {
+        const [d0x, d0y] = screenToDisp(e.touches[0].clientX, e.touches[0].clientY);
+        const [d1x, d1y] = screenToDisp(e.touches[1].clientX, e.touches[1].clientY);
+        if (isInsideImage(d0x, d0y) && isInsideImage(d1x, d1y)) e.preventDefault();
         return;
       }
+      if (e.touches.length === 1 && (st.tool === 'hand' || st.tool === 'brush')) {
+        const [dx, dy] = screenToDisp(e.touches[0].clientX, e.touches[0].clientY);
+        if (isInsideImage(dx, dy) || st.isDragging || st.isBrushing) e.preventDefault();
+      }
+    };
+    canvas.addEventListener('touchstart', handleTouchGuard, { passive: false });
+    canvas.addEventListener('touchmove', handleTouchGuard, { passive: false });
+
+    canvas.addEventListener('pointerdown', (e) => {
       if (!st.rgbImg) return;
-      const isPan = st.tool === 'hand' || st.spaceDown || e.button === 1;
       const [dx, dy] = screenToDisp(e.clientX, e.clientY);
+      const inside = isInsideImage(dx, dy);
+      if (!inside && st.pointers.size === 0) {
+        // Touch started on blank margin: do not capture or move image; allow normal webpage scrolling
+        return;
+      }
+      st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, inside });
+      if (st.pointers.size === 2) {
+        const pts = Array.from(st.pointers.values());
+        // Require BOTH fingers to land inside the image bounds for pinch zoom/pan
+        if (pts[0].inside && pts[1].inside) {
+          st.isBrushing = false;
+          st.isDragging = false;
+          st.isTapping = false;
+          st.isPinching = true;
+          try { canvas.setPointerCapture(e.pointerId); } catch {}
+          const rect = canvas.getBoundingClientRect();
+          st.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+          st.pinchStartZoom = st.zoom;
+          st.pinchStartMidX = (pts[0].x + pts[1].x) / 2 - rect.left;
+          st.pinchStartMidY = (pts[0].y + pts[1].y) / 2 - rect.top;
+          st.pinchStartPanX = st.panX;
+          st.pinchStartPanY = st.panY;
+        } else {
+          st.isPinching = false;
+        }
+        return;
+      }
+      if (!inside) return;
+
+      const isPan = st.tool === 'hand' || st.spaceDown || e.button === 1;
       st.dragStartX = e.clientX; st.dragStartY = e.clientY;
       st.panStartX = st.panX; st.panStartY = st.panY;
       st.movedDist = 0;
       if (isPan) {
         st.isDragging = true;
+        try { canvas.setPointerCapture(e.pointerId); } catch {}
         canvas.style.cursor = 'grabbing';
       } else if (st.tool === 'brush') {
         st.isBrushing = true;
+        try { canvas.setPointerCapture(e.pointerId); } catch {}
         resetStrokeCanvas();
         st.lastBrushX = dx; st.lastBrushY = dy;
         drawStrokeSegment(dx, dy, dx, dy);
         render();
       } else {
-        st.isDragging = true; // allow small tap detection on pointerup
+        // Point mode: never pan the image, only detect clean tap on pointerup
+        st.isTapping = true;
       }
     });
 
     canvas.addEventListener('pointermove', (e) => {
       if (st.pointers.has(e.pointerId)) {
-        st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        const prev = st.pointers.get(e.pointerId);
+        st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, inside: prev.inside });
       }
-      if (st.pointers.size === 2 && st.rgbImg) {
+      if (st.isPinching && st.pointers.size === 2 && st.rgbImg) {
         const pts = Array.from(st.pointers.values());
         const rect = canvas.getBoundingClientRect();
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
@@ -662,25 +719,30 @@ CANVAS_JS = r"""
       const [dx, dy] = screenToDisp(e.clientX, e.clientY);
       st.hoverImgX = dx; st.hoverImgY = dy;
       if (st.isBrushing) {
-        drawStrokeSegment(st.lastBrushX, st.lastBrushY, dx, dy);
-        st.lastBrushX = dx; st.lastBrushY = dy;
+        const cx = Math.max(0, Math.min(st.dispW, dx));
+        const cy = Math.max(0, Math.min(st.dispH, dy));
+        drawStrokeSegment(st.lastBrushX, st.lastBrushY, cx, cy);
+        st.lastBrushX = cx; st.lastBrushY = cy;
         render();
         return;
       }
       if (st.isDragging) {
         const ddx = e.clientX - st.dragStartX;
         const ddy = e.clientY - st.dragStartY;
-        st.movedDist = Math.max(st.movedDist, Math.hypot(ddx, ddy));
-        if (st.tool === 'hand' || st.spaceDown || st.movedDist > 8) {
-          st.panX = st.panStartX + ddx;
-          st.panY = st.panStartY + ddy;
-        }
+        st.panX = st.panStartX + ddx;
+        st.panY = st.panStartY + ddy;
+      } else if (st.isTapping) {
+        st.movedDist = Math.max(st.movedDist, Math.hypot(e.clientX - st.dragStartX, e.clientY - st.dragStartY));
       }
       render();
     });
 
     const endPointer = (e) => {
       st.pointers.delete(e.pointerId);
+      if (st.isPinching) {
+        if (st.pointers.size < 2) st.isPinching = false;
+        return;
+      }
       if (st.isBrushing) {
         st.isBrushing = false;
         commitBrushStroke();
@@ -690,9 +752,13 @@ CANVAS_JS = r"""
       if (st.isDragging) {
         st.isDragging = false;
         canvas.style.cursor = st.tool === 'hand' ? 'grab' : (st.tool === 'brush' ? 'none' : 'crosshair');
+        return;
+      }
+      if (st.isTapping) {
+        st.isTapping = false;
         if (st.tool === 'point' && !st.spaceDown && st.movedDist <= 8 && st.rgbImg) {
           const [dx, dy] = screenToDisp(e.clientX, e.clientY);
-          if (dx >= 0 && dy >= 0 && dx <= st.dispW && dy <= st.dispH) {
+          if (isInsideImage(dx, dy)) {
             commitPointClick(dx, dy);
           }
         }

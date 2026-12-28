@@ -47,11 +47,11 @@ class Session:
         self.seg = None
         self.masks: dict[int, dict] = {}
         self.base_auto_masks: dict[int, np.ndarray] = {}    # frame -> uint8 prob mask from auto-detect
-        self.edit_history: dict[int, list[np.ndarray]] = {}  # frame -> stack of previous uint8 masks
+        self.edit_history: list[tuple[int, dict, dict]] = []  # (frame, seg_snapshot, frame_masks_copy)
         self.tracked = False
         self.work = WORK_ROOT
         self._rgb_cache: dict[int, np.ndarray] = {}
-        self._last_canvas_seq = -1
+        self._last_canvas_seq = ""
 
     def rgb(self, i: int) -> np.ndarray:
         if i not in self._rgb_cache:
@@ -123,11 +123,10 @@ def _meta_detail(extra: str = "") -> str:
 
 
 def _push_history(i: int):
-    cur = S.current_mask_u8(i)
-    stack = S.edit_history.setdefault(i, [])
-    stack.append(cur.copy() if cur is not None else np.zeros((S.clip["height"], S.clip["width"]), dtype=np.uint8))
-    if len(stack) > 20:
-        stack.pop(0)
+    frame_masks = {o: m.copy() for o, m in S.masks.get(i, {}).items()}
+    S.edit_history.append((i, S.seg.snapshot(), frame_masks))
+    if len(S.edit_history) > 15:
+        S.edit_history.pop(0)
 
 
 def _apply_auto_detect(frame_idx: int, person_only: bool, custom_prompt: str, thr: float) -> dict:
@@ -148,14 +147,14 @@ def _apply_auto_detect(frame_idx: int, person_only: bool, custom_prompt: str, th
     S.tracked = False
 
     if res["mode"] == "boxes":
-        m = S.seg.set_boxes_union(frame_idx, res["boxes"], obj=UNIFIED_OBJ)
+        m = S.seg.set_boxes_union(frame_idx, res["boxes"], obj=UNIFIED_OBJ, is_auto=True)
         S.masks[frame_idx] = {UNIFIED_OBJ: m}
         S.base_auto_masks[frame_idx] = m.copy()
     else:
         mask_u8 = res["mask"]
         mask_bool = mask_u8 >= 128
         if mask_bool.any():
-            S.seg.set_mask(frame_idx, UNIFIED_OBJ, mask_bool)
+            S.seg.set_mask(frame_idx, UNIFIED_OBJ, mask_bool, is_auto=True)
         S.masks[frame_idx] = {UNIFIED_OBJ: mask_u8}
         S.base_auto_masks[frame_idx] = mask_u8.copy()
     return res
@@ -311,19 +310,35 @@ def on_jump(choice, bg_label, sens, feather, shift, decontam, clean):
     return _show_frame(f, bg_label, sens, feather, shift, decontam, clean)
 
 
-# ------------------------------------------------------------- HTML5 canvas events (unified mask!)
-def on_canvas_event(payload_json, frame_idx, bg_label, sens, feather, shift, decontam, clean):
+# ------------------------------------------------------------- HTML5 canvas events (B+A unified mask!)
+def _render_track_preview() -> tuple[str, list[str]]:
+    n = S.clip["n"]
+    h, w = S.clip["height"], S.clip["width"]
+    s = min(1.0, 540 / max(h, w))
+    pw, ph = max(2, int(w * s) // 2 * 2), max(2, int(h * s) // 2 * 2)
+    path = os.path.join(S.work, f"track_preview_{int(time.time())}.mp4")
+    writer = ex.PreviewWriter(path, pw, ph, S.clip["fps"])
+    for f in range(n):
+        # Always render unioned foreground as a single clean subject overlay
+        u = S.current_mask_u8(f)
+        writer.write(overlay(S.rgb(f), {UNIFIED_OBJ: u} if u is not None else None))
+    writer.close()
+    prune_old_files(S.work, keep_latest=3, protected={path}, pattern_prefix="track_preview_")
+    return path, _suspicious_frames()
+
+
+def on_canvas_event(payload_json, frame_idx, auto_retrack, bg_label, sens, feather, shift, decontam, clean):
     _need_clip()
     if not payload_json:
-        return gr.update(), gr.update(), gr.update()
+        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
     try:
         ev = json.loads(payload_json)
     except json.JSONDecodeError:
-        return gr.update(), gr.update(), gr.update()
+        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
 
     ev_key = f"{ev.get('seq', -1)}:{ev.get('ts', '')}"
     if ev.get("seq", -1) != -1 and ev_key == S._last_canvas_seq:
-        return gr.update(), gr.update(), gr.update()
+        return gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
     S._last_canvas_seq = ev_key
 
     i = int(np.clip(int(ev.get("frameIdx", frame_idx)), 0, S.clip["n"] - 1))
@@ -334,64 +349,125 @@ def on_canvas_event(payload_json, frame_idx, bg_label, sens, feather, shift, dec
 
     with S.lock:
         _push_history(i)
-        cur_u8 = S.current_mask_u8(i)
+        frame_dict = dict(S.masks.get(i, {}))
+        cur_u8 = combine(frame_dict)
         base = (cur_u8 >= 128) if cur_u8 is not None else np.zeros((h, w), dtype=bool)
+        extra_note = ""
 
         if ev_type == "brush":
             stroke = decode_mask_png(ev.get("maskPng", ""), h, w)
             if not stroke.any():
-                S.edit_history[i].pop()
-                return badge_html("⚠️ 筆刷沒有畫到任何區域", state="warn", pct=0), gr.update(), gr.update()
-            merged = (base | stroke) if action == "add" else (base & ~stroke)
-            tag = "筆刷加入" if action == "add" else "筆刷排除"
+                S.edit_history.pop()
+                return badge_html("⚠️ 筆刷沒有畫到任何區域", state="warn", pct=0), gr.update(), gr.update(), gr.update(), gr.update()
+            if action == "add":
+                # Strategy A: brush-add updates obj=1 at frame i as the authoritative anchor
+                # and supersedes stale auto-detected conditioning frames for obj=1
+                S.seg.drop_auto_for_obj(UNIFIED_OBJ, keep_frame=i)
+                cur1 = frame_dict.get(UNIFIED_OBJ)
+                m1 = ((cur1 >= 128) if cur1 is not None else np.zeros((h, w), dtype=bool)) | stroke
+                S.seg.set_mask(i, UNIFIED_OBJ, m1, is_auto=False)
+                frame_dict[UNIFIED_OBJ] = m1.astype(np.uint8) * 255
+                tag = "筆刷加入"
+            else:
+                # Subtract stroke from every object overlapping the stroke on frame i
+                hit_any = False
+                for o in list(frame_dict.keys()):
+                    om = frame_dict[o] >= 128
+                    if not (om & stroke).any():
+                        continue
+                    hit_any = True
+                    new_m = om & ~stroke
+                    S.seg.drop_auto_for_obj(o, keep_frame=i)
+                    if new_m.any():
+                        S.seg.set_mask(i, o, new_m, is_auto=False)
+                        frame_dict[o] = new_m.astype(np.uint8) * 255
+                    else:
+                        S.seg.remove_object(o)
+                        frame_dict.pop(o, None)
+                if not hit_any:
+                    S.edit_history.pop()
+                    return badge_html("ℹ️ 筆刷沒有碰到已選取的區域", state="idle", pct=0), gr.update(), gr.update(), gr.update(), gr.update()
+                tag = "筆刷排除"
         else:
             x, y = float(ev.get("x", 0)), float(ev.get("y", 0))
-            if not base.any() and action == "sub":
-                S.edit_history[i].pop()
-                return badge_html("⚠️ 目前沒有選取區域，請先切換「➕ 加入」", state="warn", pct=0), gr.update(), gr.update()
-            if not base.any():
-                res = S.seg.set_prompt(i, UNIFIED_OBJ, points=[[x, y]], labels=[1])
-                merged = res[UNIFIED_OBJ] >= 128
+            if not S.seg.has_prompts():
+                if action == "sub":
+                    S.edit_history.pop()
+                    return badge_html("⚠️ 目前沒有選取區域，請先切換「➕ 加入」", state="warn", pct=0), gr.update(), gr.update(), gr.update(), gr.update()
+                res = S.seg.set_prompt(i, UNIFIED_OBJ, points=[[x, y]], labels=[1], is_auto=False)
+                frame_dict[UNIFIED_OBJ] = res[UNIFIED_OBJ]
+                tag = "點擊加入"
+            elif action == "add":
+                # Strategy B: add clicked item as its own independent SAM 2 object anchored at frame i!
+                # It tracks forward & backward independently without fighting frame 0's mask,
+                # and is automatically unioned with everything else in preview & export.
+                clicked = S.seg.segment_single_point(i, x, y)
+                if not clicked.any():
+                    S.edit_history.pop()
+                    return badge_html("⚠️ 這個位置沒有辨識出物件，試試改用筆刷", state="warn", pct=0), gr.update(), gr.update(), gr.update(), gr.update()
+                new_obj = S.seg.next_obj_id()
+                S.seg.set_mask(i, new_obj, clicked, is_auto=False)
+                frame_dict[new_obj] = clicked.astype(np.uint8) * 255
+                tag = "點擊加入（獨立追蹤物件）"
+                extra_note = f"共 {len(S.seg.obj_ids)} 個追蹤層自動聯集"
             else:
                 clicked = S.seg.segment_single_point(i, x, y)
-                merged = (base | clicked) if action == "add" else (base & ~clicked)
-            tag = "點擊加入" if action == "add" else "點擊排除"
+                hit_any = False
+                for o in list(frame_dict.keys()):
+                    om = frame_dict[o] >= 128
+                    if not (om & clicked).any():
+                        continue
+                    hit_any = True
+                    new_m = om & ~clicked
+                    S.seg.drop_auto_for_obj(o, keep_frame=i)
+                    if new_m.any():
+                        S.seg.set_mask(i, o, new_m, is_auto=False)
+                        frame_dict[o] = new_m.astype(np.uint8) * 255
+                    else:
+                        S.seg.remove_object(o)
+                        frame_dict.pop(o, None)
+                if not hit_any:
+                    S.edit_history.pop()
+                    return badge_html("ℹ️ 點擊位置不在目前選取範圍內", state="idle", pct=0), gr.update(), gr.update(), gr.update(), gr.update()
+                tag = "點擊排除"
 
-        if merged.any():
-            S.seg.set_mask(i, UNIFIED_OBJ, merged)
-            m_u8 = merged.astype(np.uint8) * 255
-        else:
-            S.seg.remove_object(UNIFIED_OBJ)
-            m_u8 = np.zeros((h, w), dtype=np.uint8)
-        S.masks[i] = {UNIFIED_OBJ: m_u8}
+        S.masks[i] = frame_dict
         S.tracked = False
+
+        vid_upd = gr.update()
+        sus_upd = gr.update()
+        if auto_retrack and S.seg.has_prompts():
+            _run_propagation(anchor_frame=i)
+            path, sus_list = _render_track_preview()
+            vid_upd = path
+            sus_upd = gr.update(choices=sus_list, value=None)
+            extra_note = (extra_note + " · " if extra_note else "") + f"已自動從影格 {i} 雙向重追蹤全片"
+        else:
+            extra_note = (extra_note + " · " if extra_note else "") + f"影格 {i} 已更新，按「▶️ 追蹤全片」即可套用到整部影片"
 
         pv = _render_preview(i, bg_label, sens, feather, shift, decontam, clean)
         cjs = S.canvas_json(i)
 
-    ms = (time.perf_counter() - t0) * 1000.0
+    ms = time.perf_counter() - t0
+    dur = f"{ms:.1f}s" if ms >= 1.0 else f"{ms * 1000:.0f}ms"
     return (badge_html(f"✅ {tag}成功（影格 {i}）", state="done", pct=100,
-                       detail=_meta_detail(f"耗時 {ms:.0f}ms · 修完記得按「▶️ 追蹤全片」")),
-            pv, cjs)
+                       detail=_meta_detail(f"耗時 {dur} ｜ {extra_note}")),
+            pv, cjs, vid_upd, sus_upd)
 
 
 def on_undo(i, bg_label, sens, feather, shift, decontam, clean):
     _need_clip()
     i = int(np.clip(int(i), 0, S.clip["n"] - 1))
-    stack = S.edit_history.get(i) or []
-    if not stack:
-        return badge_html("⚠️ 這個影格沒有可復原的操作", state="warn", pct=0), gr.update(), gr.update()
+    if not S.edit_history:
+        return badge_html("⚠️ 沒有可復原的操作", state="warn", pct=0), gr.update(), gr.update()
     with S.lock:
-        prev = stack.pop()
-        if (prev >= 128).any():
-            S.seg.set_mask(i, UNIFIED_OBJ, prev >= 128)
-        else:
-            S.seg.remove_object(UNIFIED_OBJ)
-        S.masks[i] = {UNIFIED_OBJ: prev}
+        prev_frame, snap, prev_frame_masks = S.edit_history.pop()
+        S.seg.restore(snap)
+        S.masks[prev_frame] = prev_frame_masks
         S.tracked = False
         pv = _render_preview(i, bg_label, sens, feather, shift, decontam, clean)
         cjs = S.canvas_json(i)
-    return badge_html(f"↩️ 已復原一步（影格 {i}）", state="done", pct=100, detail=_meta_detail()), pv, cjs
+    return badge_html(f"↩️ 已復原一步（影格 {prev_frame}）", state="done", pct=100, detail=_meta_detail()), pv, cjs
 
 
 def on_reset_mask(i, bg_label, sens, feather, shift, decontam, clean):
@@ -401,11 +477,11 @@ def on_reset_mask(i, bg_label, sens, feather, shift, decontam, clean):
     if base is None:
         return badge_html("ℹ️ 這個影格沒有自動偵測紀錄，可按「重新自動偵測」", state="idle", pct=0), gr.update(), gr.update()
     with S.lock:
-        S.edit_history[i] = []
+        S.edit_history.clear()
+        S.seg.reset()
+        S.masks.clear()
         if (base >= 128).any():
-            S.seg.set_mask(i, UNIFIED_OBJ, base >= 128)
-        else:
-            S.seg.remove_object(UNIFIED_OBJ)
+            S.seg.set_mask(i, UNIFIED_OBJ, base >= 128, is_auto=True)
         S.masks[i] = {UNIFIED_OBJ: base.copy()}
         S.tracked = False
         pv = _render_preview(i, bg_label, sens, feather, shift, decontam, clean)
@@ -425,8 +501,10 @@ def on_preset(val, i, bg_label, feather, shift, decontam, clean):
 
 
 # -------------------------------------------------------------- ③ track
-def _run_propagation(progress_fn=None):
-    S.masks = S.seg.propagate(progress_fn)
+def _run_propagation(progress_fn=None, anchor_frame: int | None = None):
+    if anchor_frame is None:
+        anchor_frame = S.seg.last_anchor_frame
+    S.masks = S.seg.propagate(progress_fn, anchor_frame=anchor_frame)
     S.tracked = True
 
 
@@ -438,8 +516,8 @@ def on_track():
 
     t0 = time.perf_counter()
     with S.lock:
-        n = S.clip["n"]
-        yield badge_html("⏳ 正在雙向追蹤全片…", state="busy", pct=8, detail=_meta_detail()), gr.update(), gr.update()
+        n_objs = len(S.seg.obj_ids)
+        yield badge_html(f"⏳ 正在雙向追蹤全片（{n_objs} 層自動聯集）…", state="busy", pct=8, detail=_meta_detail()), gr.update(), gr.update()
         t_track = time.perf_counter()
         _run_propagation()
         dt_track = time.perf_counter() - t_track
@@ -448,18 +526,9 @@ def on_track():
                           detail=_meta_detail(f"追蹤 {dt_track:.1f}s")),
                gr.update(), gr.update())
         t_pv = time.perf_counter()
-        h, w = S.clip["height"], S.clip["width"]
-        s = min(1.0, 540 / max(h, w))
-        pw, ph = max(2, int(w * s) // 2 * 2), max(2, int(h * s) // 2 * 2)
-        path = os.path.join(S.work, f"track_preview_{int(time.time())}.mp4")
-        writer = ex.PreviewWriter(path, pw, ph, S.clip["fps"])
-        for f in range(n):
-            writer.write(overlay(S.rgb(f), S.masks.get(f)))
-        writer.close()
-        prune_old_files(S.work, keep_latest=3, protected={path}, pattern_prefix="track_preview_")
+        path, sus = _render_track_preview()
         dt_pv = time.perf_counter() - t_pv
 
-    sus = _suspicious_frames()
     total = time.perf_counter() - t0
     msg = "✅ 追蹤完成！播放檢查，有錯可直接跳轉到該影格微調"
     if sus:
@@ -579,7 +648,11 @@ def build_ui() -> tuple[gr.Blocks, dict]:
                         custom_prompt = gr.Textbox(value="", label="指定主體（留空＝自動；例：red cup、狗）")
                         thr = gr.Slider(0.1, 0.8, value=0.32, step=0.05, label="文字偵測門檻")
                         redet_btn = gr.Button("🔍 重新自動偵測目前影格", variant="secondary")
-                    track_btn = gr.Button("▶️ 追蹤全片／重新追蹤", variant="primary", size="lg")
+                    auto_retrack = gr.Checkbox(
+                        value=False,
+                        label="⚡ 微調後自動重追蹤全片（開啟＝每次點擊／筆刷自動套用到整部影片；關閉＝手動按下方按鈕）",
+                    )
+                    track_btn = gr.Button("▶️ 追蹤全片／從修正影格重追蹤", variant="primary", size="lg")
 
                 # ③ 追蹤結果預覽與問題影格
                 with gr.Group():
@@ -651,7 +724,12 @@ def build_ui() -> tuple[gr.Blocks, dict]:
         next_btn.click(lambda i, *a: on_step(i, 1, *a), [frame] + edge_args, [frame, out_preview, canvas_data], show_progress="hidden")
         sus.change(on_jump, [sus] + edge_args, [frame, out_preview, canvas_data], show_progress="hidden")
 
-        canvas_trigger.click(on_canvas_event, [canvas_event, frame] + edge_args, [status, out_preview, canvas_data], show_progress="hidden")
+        canvas_trigger.click(
+            on_canvas_event,
+            [canvas_event, frame, auto_retrack] + edge_args,
+            [status, out_preview, canvas_data, track_vid, sus],
+            show_progress="hidden",
+        )
         undo_btn.click(on_undo, [frame] + edge_args, [status, out_preview, canvas_data], show_progress="hidden")
         reset_btn.click(on_reset_mask, [frame] + edge_args, [status, out_preview, canvas_data], show_progress="hidden")
         redet_btn.click(on_redetect, [frame, person_only, custom_prompt, thr] + edge_args, [status, out_preview, canvas_data, sus])
