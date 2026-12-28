@@ -1,9 +1,12 @@
 # torch / torchvision are preinstalled on Colab (install them yourself elsewhere).
 # SAM 2 is installed separately from GitHub (see notebook / README):
 #   SAM2_BUILD_CUDA=0 pip install --no-deps "git+https://github.com/facebookresearch/sam2.git"
-gradio>=6.0
+# On GPU machines, install rembg[gpu] instead of rembg[cpu] (done automatically in Colab notebook).
+gradio>=4.40.0
 yt-dlp
 opencv-python-headless
+scipy
+rembg
 transformers>=4.45
 huggingface_hub
 hydra-core>=1.3.2

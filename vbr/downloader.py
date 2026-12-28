@@ -11,11 +11,18 @@ class DownloadError(RuntimeError):
     pass
 
 
-def download_video(url: str, out_dir: str, cookies_path: str | None = None, item: int = 1) -> str:
+def download_video(
+    url: str,
+    out_dir: str,
+    cookies_path: str | None = None,
+    item: int = 1,
+    timeout: int = 30,
+) -> str:
     """Download the best-quality video of `url` into `out_dir` and return the file path.
 
     item: for carousel / multi-video posts, which video (1-based) to take.
     cookies_path: Netscape cookies.txt for sites that require login (e.g. Instagram).
+    timeout: socket timeout in seconds so hung connections never block the queue forever.
     """
     import yt_dlp
 
@@ -35,6 +42,8 @@ def download_video(url: str, out_dir: str, cookies_path: str | None = None, item
         "no_warnings": True,
         "noprogress": True,
         "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": int(timeout),
     }
     if cookies_path:
         opts["cookiefile"] = cookies_path
@@ -49,6 +58,8 @@ def download_video(url: str, out_dir: str, cookies_path: str | None = None, item
         if any(k in low for k in ("login", "cookies", "rate-limit", "private", "401", "403", "not available")):
             hint = ("\n\n💡 這個網站需要登入或暫時擋下了請求。請在「進階：cookies」上傳你帳號的 cookies.txt 後再試，"
                     "或先把影片存到手機再直接上傳。")
+        elif "timed out" in low or "timeout" in low:
+            hint = "\n\n💡 連線逾時，網站沒有回應。請再試一次，或先把影片存到手機再直接上傳。"
         elif "no video" in low:
             hint = "\n\n💡 這則貼文可能沒有影片（只有照片），或輪播中的第幾則設定錯了。"
         raise DownloadError(f"下載失敗：{msg[-600:]}{hint}") from e

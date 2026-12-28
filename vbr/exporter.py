@@ -38,16 +38,23 @@ def _cover(img: np.ndarray, w: int, h: int) -> np.ndarray:
     return img[y:y + h, x:x + w]
 
 
-def make_background(bg_mode: str, rgb: np.ndarray, color=None, image: np.ndarray | None = None) -> np.ndarray:
-    h, w = rgb.shape[:2]
+def make_static_background(bg_mode: str, h: int, w: int, color=None, image: np.ndarray | None = None) -> np.ndarray | None:
+    """Precompute static background once before the frame loop (returns None for per-frame blur)."""
     if bg_mode == BG_BLUR:
-        return cv2.GaussianBlur(rgb, (0, 0), sigmaX=max(h, w) / 40)
+        return None
     if bg_mode == BG_IMAGE and image is not None:
         if image.ndim == 2:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
         return _cover(image[..., :3], w, h)
     c = parse_color(color) if bg_mode == BG_CUSTOM_COLOR else BG_PRESETS.get(bg_mode, (0, 255, 0))
-    return np.full_like(rgb, c)
+    return np.full((h, w, 3), c, dtype=np.uint8)
+
+
+def make_background(bg_mode: str, rgb: np.ndarray, color=None, image: np.ndarray | None = None) -> np.ndarray:
+    h, w = rgb.shape[:2]
+    if bg_mode == BG_BLUR:
+        return cv2.GaussianBlur(rgb, (0, 0), sigmaX=max(h, w) / 40)
+    return make_static_background(bg_mode, h, w, color=color, image=image)  # type: ignore[return-value]
 
 
 def composite(rgb: np.ndarray, alpha: np.ndarray, bg: np.ndarray) -> np.ndarray:
@@ -57,7 +64,7 @@ def composite(rgb: np.ndarray, alpha: np.ndarray, bg: np.ndarray) -> np.ndarray:
 
 def export_all(
     files: list[str],
-    alpha_fn: Callable[[int, np.ndarray], np.ndarray],
+    alpha_fn: Callable[[int, np.ndarray], np.ndarray | tuple[np.ndarray, np.ndarray]],
     fps: float,
     out_dir: str,
     formats: list[str],
@@ -72,7 +79,10 @@ def export_all(
     name: str = "output",
     progress: Callable[[float, str], None] | None = None,
 ) -> list[str]:
-    """Render every frame and encode the requested formats. Returns output file paths."""
+    """Render every frame and encode the requested formats. Returns output file paths.
+
+    `alpha_fn(i, rgb)` may return either `alpha` (float32 HxW) or `(clean_rgb, alpha)`.
+    """
     if not formats:
         raise ValueError("請至少選擇一種輸出格式")
     os.makedirs(out_dir, exist_ok=True)
@@ -88,15 +98,26 @@ def export_all(
 
     from .video_io import read_rgb
 
+    # Precompute static background once instead of resizing/allocating on every frame
+    static_bg = None
+    if need_comp and files:
+        sample = read_rgb(files[0])
+        static_bg = make_static_background(bg_mode, sample.shape[0], sample.shape[1], bg_color, bg_image)
+
     def work(i: int):
         rgb = read_rgb(files[i])
-        alpha = alpha_fn(i, rgb)
+        res = alpha_fn(i, rgb)
+        if isinstance(res, tuple):
+            rgb_out, alpha = res
+        else:
+            rgb_out, alpha = rgb, res
         if need_rgba:
             a8 = (alpha * 255).round().astype(np.uint8)
-            bgra = np.dstack([cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), a8])
+            bgra = np.dstack([cv2.cvtColor(rgb_out, cv2.COLOR_RGB2BGR), a8])
             cv2.imwrite(os.path.join(rgba_dir, f"{i:05d}.png"), bgra, [cv2.IMWRITE_PNG_COMPRESSION, 3])
         if need_comp:
-            out = composite(rgb, alpha, make_background(bg_mode, rgb, bg_color, bg_image))
+            bg = static_bg if static_bg is not None else cv2.GaussianBlur(rgb, (0, 0), sigmaX=max(rgb.shape[:2]) / 40)
+            out = composite(rgb_out, alpha, bg)
             cv2.imwrite(os.path.join(comp_dir, f"{i:05d}.jpg"), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                         [cv2.IMWRITE_JPEG_QUALITY, 95])
 

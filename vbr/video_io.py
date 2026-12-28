@@ -73,8 +73,13 @@ def extract(src: str, work_dir: str, start: float = 0, end: float = 0, fps: floa
     vf = (f"fps={target_fps:.5f},"
           f"scale=w='if(gte(iw,ih),min(iw,{m}),-2)':h='if(gte(iw,ih),-2,min(ih,{m}))':flags=lanczos,"
           f"scale=trunc(iw/2)*2:trunc(ih/2)*2")
-    trim = ["-ss", f"{start:.3f}"] + (["-to", f"{end:.3f}"] if end else [])
-    run(["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-vf", vf, "-frames:v", str(int(max_frames)),
+    # Use -ss + -t (duration) after -i for frame-accurate trimming and tighter A/V sync.
+    trim = []
+    if start > 0:
+        trim += ["-ss", f"{start:.3f}"]
+    if seg > 0:
+        trim += ["-t", f"{seg:.3f}"]
+    run(["ffmpeg", "-y", "-v", "error", "-i", src, *trim, "-vf", vf, "-frames:v", str(int(max_frames)),
          "-q:v", "2", "-start_number", "0", os.path.join(frames_dir, "%05d.jpg")])
 
     files = sorted(glob.glob(os.path.join(frames_dir, "*.jpg")))
@@ -85,8 +90,13 @@ def extract(src: str, work_dir: str, start: float = 0, end: float = 0, fps: floa
     audio = None
     if info["has_audio"]:
         audio = os.path.join(work_dir, "audio.m4a")
+        actual_dur = len(files) / max(target_fps, 0.1)
+        a_trim = []
+        if start > 0:
+            a_trim += ["-ss", f"{start:.3f}"]
+        a_trim += ["-t", f"{actual_dur:.3f}"]
         try:
-            run(["ffmpeg", "-y", "-v", "error", *trim, "-i", src, "-vn", "-c:a", "aac", "-b:a", "160k", audio])
+            run(["ffmpeg", "-y", "-v", "error", "-i", src, *a_trim, "-vn", "-c:a", "aac", "-b:a", "160k", audio])
         except RuntimeError:
             audio = None
 
